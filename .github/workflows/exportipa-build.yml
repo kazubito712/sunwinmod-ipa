@@ -1,0 +1,736 @@
+# Duoc tao boi exportipa CLI (https://github.com/) - dung sua tay tru khi biet ro.
+# Nhan project.zip tu GitHub Release -> xcodebuild archive/export tren macOS runner -> IPA.
+name: exportipa
+run-name: "exportipa ${{ inputs.run_marker }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_marker:
+        description: "Ma bam run do CLI sinh ra"
+        required: true
+        default: "manual"
+      asset_tag:
+        description: "Tag cua release chua project.zip"
+        required: true
+      runner:
+        description: "Nhan macOS runner (macos-latest, macos-15, macos-14...)"
+        required: false
+        default: "macos-latest"
+      options:
+        description: "JSON tuy chon build (scheme, configuration, exportMethod, ...)"
+        required: false
+        default: "{}"
+
+permissions:
+  contents: write
+  actions: read
+  pages: write
+  id-token: write
+
+jobs:
+  build:
+    name: Build IPA
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 180
+    outputs:
+      publish_pages: ${{ steps.site.outputs.publish_pages }}
+      ipa_name: ${{ steps.pack.outputs.ipa_name }}
+      install_url: ${{ steps.site.outputs.install_url }}
+      ipa_url: ${{ steps.publish.outputs.ipa_url }}
+    steps:
+      # ----------------------------------------------------------------- setup
+      - name: Doc tuy chon
+        id: opt
+        shell: bash
+        env:
+          OPTIONS_JSON: ${{ inputs.options }}
+        run: |
+          set -euo pipefail
+          OPT_FILE="$RUNNER_TEMP/options.json"
+          printf '%s' "$OPTIONS_JSON" > "$OPT_FILE"
+          if ! jq -e . "$OPT_FILE" >/dev/null 2>&1; then
+            echo "::error::input 'options' khong phai JSON hop le"; cat "$OPT_FILE"; exit 1
+          fi
+          opt() {
+            jq -r --arg k "$1" --arg d "$2" \
+              'if has($k) and (getpath([$k]) != null) and (getpath([$k]) != "") then getpath([$k]) else $d end | tostring' \
+              "$OPT_FILE" | tr -d '[:cntrl:]'
+          }
+          {
+            echo "SCHEME=$(opt scheme '')"
+            echo "CONFIGURATION=$(opt configuration 'Release')"
+            echo "EXPORT_METHOD=$(opt exportMethod 'development')"
+            echo "TEAM_ID_OPT=$(opt teamId '')"
+            echo "BUNDLE_ID_OPT=$(opt bundleId '')"
+            echo "MARKETING_VERSION=$(opt marketingVersion '')"
+            echo "BUILD_NUMBER=$(opt buildNumber '')"
+            echo "UNSIGNED=$(opt unsigned 'false')"
+            echo "XCODE_VERSION=$(opt xcodeVersion '')"
+            echo "PUBLISH_PAGES=$(opt publishPages 'true')"
+            echo "APP_TITLE=$(opt appTitle '')"
+            echo "SIGN_MODE=$(opt signMode 'archive')"
+            echo "AUTO_RETRY=$(opt autoRetry 'true')"
+            echo "KEEP_SOURCE=$(opt keepSourceRelease 'false')"
+            echo "EXTRA_BUILD_ARGS=$(opt extraBuildArgs '')"
+          } >> "$GITHUB_ENV"
+          echo "Tuy chon:"; jq . "$OPT_FILE"
+
+      - name: Chon Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${XCODE_VERSION}" ]; then
+            APP="/Applications/Xcode_${XCODE_VERSION}.app"
+            if [ ! -d "$APP" ]; then
+              echo "::warning::Khong thay $APP. Cac ban co san:"; ls -d /Applications/Xcode*.app || true
+            else
+              sudo xcode-select -s "$APP"
+            fi
+          fi
+          xcodebuild -version
+          echo "XCODE_PATH=$(xcode-select -p)" >> "$GITHUB_ENV"
+
+      # -------------------------------------------------------------- lay source
+      - name: Tai project.zip tu release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_TAG: ${{ inputs.asset_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/src"
+          gh release download "$ASSET_TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/src" -p 'project.zip*' --clobber
+          cd "$RUNNER_TEMP/src"
+          if ls project.zip.part* >/dev/null 2>&1; then
+            echo "Ghep $(ls project.zip.part* | wc -l | tr -d ' ') phan..."
+            cat $(ls project.zip.part* | sort) > project.zip
+            rm -f project.zip.part*
+          fi
+          ls -lh project.zip
+          echo "Giai nen..."
+          mkdir -p "$GITHUB_WORKSPACE/_proj"
+          ditto -x -k project.zip "$GITHUB_WORKSPACE/_proj"
+          rm -f project.zip
+
+      - name: Xac dinh Xcode project
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$GITHUB_WORKSPACE/_proj"
+          PROJ_FILE="$(find "$ROOT" -maxdepth 4 -name '*.xcodeproj' -not -path '*/Pods/*' | sort | head -1 || true)"
+          if [ -z "$PROJ_FILE" ]; then
+            echo "::error::Khong tim thay *.xcodeproj trong goi da tai len."
+            find "$ROOT" -maxdepth 3 | head -60
+            exit 1
+          fi
+          DIR="$(dirname "$PROJ_FILE")"
+          echo "Thu muc project: $DIR"
+          echo "PROJ_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "PROJ_FILE=$PROJ_FILE" >> "$GITHUB_ENV"
+          echo "PBXPROJ=$PROJ_FILE/project.pbxproj" >> "$GITHUB_ENV"
+
+      # Windows/NTFS khong co bit +x, zip tu Windows lam mat quyen thuc thi.
+      # Unity co build phase goi thang Il2CppOutputProject/IL2CPP/build/deploy_*/il2cpp,
+      # UnityLinker, bee_backend, process_symbols.sh, usymtool... -> phai tra lai +x.
+      - name: Khoi phuc quyen thuc thi
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd "$PROJ_DIR"
+          SH=0
+          while IFS= read -r f; do
+            chmod +x "$f" && SH=$((SH + 1))
+          done < <(find . -type f -name '*.sh')
+
+          BIN=0
+          while IFS= read -r f; do
+            MAGIC="$(od -An -tx1 -N4 "$f" 2>/dev/null | tr -d '[:space:]')"
+            case "$MAGIC" in
+              cffaedfe|cefaedfe|feedfacf|feedface|cafebabe|bebafeca)
+                chmod +x "$f" && BIN=$((BIN + 1)) ;;
+            esac
+          done < <(find . -type f ! -name '*.*')
+
+          echo "Da dat +x cho $SH script va $BIN binary Mach-O."
+          for D in Il2CppOutputProject/IL2CPP/build/deploy_*; do
+            [ -d "$D" ] || continue
+            echo "  $D: il2cpp=$([ -x "$D/il2cpp" ] && echo co || echo KHONG)"
+          done
+
+      - name: CocoaPods (neu co Podfile)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "$PROJ_DIR/Podfile" ]; then
+            echo "Tim thay Podfile -> pod install"
+            cd "$PROJ_DIR"
+            pod install --repo-update
+            WS="$(find "$PROJ_DIR" -maxdepth 1 -name '*.xcworkspace' | head -1)"
+            if [ -n "$WS" ]; then echo "WORKSPACE=$WS" >> "$GITHUB_ENV"; fi
+          else
+            echo "Khong co Podfile, bo qua."
+          fi
+
+      - name: Xac dinh scheme
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJ_DIR"
+          if [ -n "${WORKSPACE:-}" ]; then LIST_ARGS=(-workspace "$WORKSPACE"); else LIST_ARGS=(-project "$PROJ_FILE"); fi
+          LIST_RAW="$(xcodebuild "${LIST_ARGS[@]}" -list -json 2>/dev/null || true)"
+          LIST_JSON="$(printf '%s' "$LIST_RAW" | sed -n '/^{/,$p')"
+          [ -n "$LIST_JSON" ] || LIST_JSON='{}'
+          SCHEMES="$(echo "$LIST_JSON" | jq -r '(.project.schemes // .workspace.schemes // [])[]' 2>/dev/null || true)"
+
+          # Target kieu application trong pbxproj - dung khi khong co shared scheme,
+          # va de khong lo cham vao UnityFramework / GameAssembly / Tests.
+          APP_TARGET="$(awk '
+            /Begin PBXNativeTarget section/{b=1}
+            /End PBXNativeTarget section/{b=0}
+            b && match($0, /\/\* [^*]+ \*\/ = \{/) { name = substr($0, RSTART+3, RLENGTH-10) }
+            b && /productType = "com.apple.product-type.application"/ { print name; exit }
+          ' "$PBXPROJ" || true)"
+
+          echo "Shared scheme : ${SCHEMES:-<khong co>}"
+          echo "Target app    : ${APP_TARGET:-<khong ro>}"
+
+          WANT="${SCHEME:-}"
+          # Scheme duoc chi dinh nhung project nay khong co -> tu chon thay vi chet.
+          if [ -n "$WANT" ] && ! echo "$SCHEMES" | grep -qx "$WANT" && [ "$WANT" != "$APP_TARGET" ]; then
+            echo "::warning::Project nay khong co scheme/target ten '$WANT' -> tu chon cai khac."
+            WANT=""
+          fi
+          if [ -z "$WANT" ] && [ -n "$APP_TARGET" ] && echo "$SCHEMES" | grep -qx "$APP_TARGET"; then
+            WANT="$APP_TARGET"
+          fi
+          [ -n "$WANT" ] || WANT="$(echo "$SCHEMES" | grep -x 'Unity-iPhone' || true)"
+          [ -n "$WANT" ] || WANT="$(echo "$SCHEMES" | head -1)"
+          [ -n "$WANT" ] || WANT="$APP_TARGET"
+          if [ -z "$WANT" ]; then
+            echo "::error::Khong xac dinh duoc scheme lan target app nao de build."
+            echo "$LIST_JSON" | jq -r '(.project.targets // [])[]' 2>/dev/null || true
+            exit 1
+          fi
+
+          # Chua co shared scheme thi tu sinh tu target tuong ung.
+          if ! echo "$SCHEMES" | grep -qx "$WANT"; then
+            echo "::warning::Khong co shared scheme '$WANT' -> tu tao."
+            UUID="$(awk -v name="$WANT" '
+              /Begin PBXNativeTarget section/{b=1}
+              /End PBXNativeTarget section/{b=0}
+              b && index($0, "/* " name " */ = {") { print $1; exit }
+            ' "$PBXPROJ")"
+            if [ -z "$UUID" ]; then
+              echo "::error::Khong tim thay target '$WANT' trong project.pbxproj."
+              exit 1
+            fi
+            mkdir -p "$PROJ_FILE/xcshareddata/xcschemes"
+            cat > "$PROJ_FILE/xcshareddata/xcschemes/$WANT.xcscheme" <<XSCHEME
+          <?xml version="1.0" encoding="UTF-8"?>
+          <Scheme LastUpgradeVersion="1500" version="1.7">
+             <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">
+                <BuildActionEntries>
+                   <BuildActionEntry buildForTesting="YES" buildForRunning="YES" buildForProfiling="YES" buildForArchiving="YES" buildForAnalyzing="YES">
+                      <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="$UUID" BuildableName="$WANT.app" BlueprintName="$WANT" ReferencedContainer="container:$(basename "$PROJ_FILE")"></BuildableReference>
+                   </BuildActionEntry>
+                </BuildActionEntries>
+             </BuildAction>
+             <ArchiveAction buildConfiguration="$CONFIGURATION" revealArchiveInOrganizer="YES"></ArchiveAction>
+             <LaunchAction buildConfiguration="$CONFIGURATION"></LaunchAction>
+             <ProfileAction buildConfiguration="$CONFIGURATION"></ProfileAction>
+             <AnalyzeAction buildConfiguration="$CONFIGURATION"></AnalyzeAction>
+             <TestAction buildConfiguration="Debug"></TestAction>
+          </Scheme>
+          XSCHEME
+          fi
+          echo "Dung scheme: $WANT"
+          echo "SCHEME=$WANT" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------- chu ky so
+      - name: Nap chung chi & provisioning profile
+        id: signing
+        shell: bash
+        env:
+          P12_BASE64: ${{ secrets.IOS_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          PROFILES_BASE64: ${{ secrets.IOS_MOBILEPROVISION_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ "$UNSIGNED" = "true" ]; then
+            echo "Che do unsigned -> bo qua chu ky."; exit 0
+          fi
+          if [ -z "${P12_BASE64:-}" ] || [ -z "${PROFILES_BASE64:-}" ]; then
+            echo "::error::Thieu secret IOS_P12_BASE64 hoac IOS_MOBILEPROVISION_BASE64. Chay 'exportipa secrets' hoac build voi --unsigned."
+            exit 1
+          fi
+
+          KEYCHAIN="$RUNNER_TEMP/exportipa.keychain-db"
+          KPW="$(uuidgen)"
+          echo "KEYCHAIN_PATH=$KEYCHAIN" >> "$GITHUB_ENV"
+
+          printf '%s' "$P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KPW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KPW" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "${P12_PASSWORD:-}" -A -t cert -f pkcs12
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KPW" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | sed s/\"//g)
+
+          IDENTITY_LINE="$(security find-identity -v -p codesigning "$KEYCHAIN" | grep -E '^\s+1\)' || true)"
+          if [ -z "$IDENTITY_LINE" ]; then
+            echo "::error::Khong tim thay signing identity trong file .p12. Kiem tra lai mat khau va chung chi."
+            security find-identity -v "$KEYCHAIN" || true
+            exit 1
+          fi
+          IDENTITY_SHA="$(echo "$IDENTITY_LINE" | awk '{print $2}')"
+          IDENTITY_NAME="$(echo "$IDENTITY_LINE" | sed -E 's/.*"(.*)".*/\1/')"
+          echo "Signing identity: $IDENTITY_NAME"
+          echo "SIGN_IDENTITY_SHA=$IDENTITY_SHA" >> "$GITHUB_ENV"
+          echo "SIGN_IDENTITY_NAME=$IDENTITY_NAME" >> "$GITHUB_ENV"
+
+          PP_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PP_DIR"
+          IDX=0
+          MAIN_NAME=""; MAIN_TEAM=""; MAIN_APPID=""; MAIN_TYPE=""
+          IFS=';' read -ra BLOBS <<< "$PROFILES_BASE64" || true
+          for BLOB in "${BLOBS[@]}"; do
+            CLEAN="$(printf '%s' "$BLOB" | tr -d '[:space:]')"
+            [ -z "$CLEAN" ] && continue
+            RAW="$RUNNER_TEMP/pp_$IDX.mobileprovision"
+            printf '%s' "$CLEAN" | base64 --decode > "$RAW"
+            PLIST="$RUNNER_TEMP/pp_$IDX.plist"
+            security cms -D -i "$RAW" > "$PLIST"
+            UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$PLIST")"
+            NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$PLIST")"
+            TEAM="$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$PLIST")"
+            APPID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$PLIST")"
+            EXPIRY="$(/usr/libexec/PlistBuddy -c 'Print :ExpirationDate' "$PLIST")"
+            PROVISIONED="$(/usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices' "$PLIST" 2>/dev/null | grep -c '    ' || true)"
+            cp "$RAW" "$PP_DIR/$UUID.mobileprovision"
+            echo "Profile #$IDX: $NAME | team=$TEAM | app-id=$APPID | het han=$EXPIRY | devices=$PROVISIONED"
+            if [ $IDX -eq 0 ]; then
+              MAIN_NAME="$NAME"; MAIN_TEAM="$TEAM"; MAIN_APPID="$APPID"
+            fi
+            IDX=$((IDX + 1))
+          done
+          if [ $IDX -eq 0 ]; then echo "::error::Khong doc duoc provisioning profile nao."; exit 1; fi
+
+          PROFILE_BUNDLE_ID="${MAIN_APPID#${MAIN_TEAM}.}"
+          echo "PROFILE_NAME=$MAIN_NAME" >> "$GITHUB_ENV"
+          echo "PROFILE_TEAM=${TEAM_ID_OPT:-$MAIN_TEAM}" >> "$GITHUB_ENV"
+          echo "PROFILE_BUNDLE_ID=$PROFILE_BUNDLE_ID" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------- version/bundle id
+      - name: Cap nhat version & bundle id
+        shell: bash
+        run: |
+          set -euo pipefail
+          PLIST="$PROJ_DIR/Info.plist"
+          if [ -f "$PLIST" ]; then
+            if [ -n "$MARKETING_VERSION" ]; then
+              plutil -replace CFBundleShortVersionString -string "$MARKETING_VERSION" "$PLIST"
+              echo "CFBundleShortVersionString = $MARKETING_VERSION"
+            fi
+            if [ -n "$BUILD_NUMBER" ]; then
+              plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$PLIST"
+              echo "CFBundleVersion = $BUILD_NUMBER"
+            fi
+          else
+            echo "::warning::Khong thay $PLIST, bo qua buoc doi version."
+          fi
+
+      # ------------------------------------------------------------ archive
+      - name: xcodebuild archive
+        id: archive
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/logs"
+          ARCHIVE="$RUNNER_TEMP/exportipa.xcarchive"
+          DD="$RUNNER_TEMP/dd"
+          echo "ARCHIVE_PATH=$ARCHIVE" >> "$GITHUB_ENV"
+
+          BASE=()
+          if [ -n "${WORKSPACE:-}" ]; then BASE+=(-workspace "$WORKSPACE"); else BASE+=(-project "$PROJ_FILE"); fi
+          BASE+=(-scheme "$SCHEME" -configuration "$CONFIGURATION")
+          BASE+=(-destination 'generic/platform=iOS' -archivePath "$ARCHIVE" -derivedDataPath "$DD")
+          BASE+=(-parallelizeTargets)
+
+          SETTINGS=(ENABLE_BITCODE=NO COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=NO)
+          [ -n "$BUNDLE_ID_OPT" ] && SETTINGS+=("PRODUCT_BUNDLE_IDENTIFIER=$BUNDLE_ID_OPT")
+          [ -n "$MARKETING_VERSION" ] && SETTINGS+=("MARKETING_VERSION=$MARKETING_VERSION")
+          [ -n "$BUILD_NUMBER" ] && SETTINGS+=("CURRENT_PROJECT_VERSION=$BUILD_NUMBER")
+          if [ -n "$EXTRA_BUILD_ARGS" ]; then
+            # shellcheck disable=SC2206
+            EXTRA=($EXTRA_BUILD_ARGS); SETTINGS+=("${EXTRA[@]}")
+          fi
+
+          SIGNED_SETTINGS=()
+          UNSIGNED_SETTINGS=(CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= CODE_SIGN_ENTITLEMENTS= PROVISIONING_PROFILE_SPECIFIER=)
+          if [ "$UNSIGNED" != "true" ]; then
+            SIGNED_SETTINGS=(
+              CODE_SIGN_STYLE=Manual
+              "DEVELOPMENT_TEAM=$PROFILE_TEAM"
+              "PROVISIONING_PROFILE_SPECIFIER=$PROFILE_NAME"
+              "CODE_SIGN_IDENTITY=$SIGN_IDENTITY_SHA"
+              "OTHER_CODE_SIGN_FLAGS=--keychain $KEYCHAIN_PATH"
+            )
+          fi
+
+          run_archive() {
+            local label="$1"; shift
+            local log="$RUNNER_TEMP/logs/archive-$label.log"
+            echo "::group::xcodebuild archive ($label)"
+            if command -v xcbeautify >/dev/null 2>&1; then
+              xcodebuild "${BASE[@]}" "$@" archive 2>&1 | tee "$log" | xcbeautify
+            elif command -v xcpretty >/dev/null 2>&1; then
+              xcodebuild "${BASE[@]}" "$@" archive 2>&1 | tee "$log" | xcpretty --simple
+            else
+              xcodebuild "${BASE[@]}" "$@" archive 2>&1 | tee "$log"
+            fi
+            local st=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ $st -ne 0 ]; then
+              echo "----- 200 dong cuoi cua $log -----"
+              tail -n 200 "$log"
+              grep -nE 'error:|Code Sign(ing)? error|No profile|does not support provisioning' "$log" | tail -n 40 || true
+            fi
+            return $st
+          }
+
+          if [ "$UNSIGNED" = "true" ]; then
+            run_archive unsigned "${SETTINGS[@]}" "${UNSIGNED_SETTINGS[@]}"
+            ST=$?
+            echo "ARCHIVE_SIGNED=false" >> "$GITHUB_ENV"
+          elif [ "$SIGN_MODE" = "export" ]; then
+            run_archive nosign "${SETTINGS[@]}" "${UNSIGNED_SETTINGS[@]}"
+            ST=$?
+            echo "ARCHIVE_SIGNED=false" >> "$GITHUB_ENV"
+          else
+            run_archive signed "${SETTINGS[@]}" "${SIGNED_SETTINGS[@]}"
+            ST=$?
+            echo "ARCHIVE_SIGNED=true" >> "$GITHUB_ENV"
+            if [ $ST -ne 0 ] && [ "$AUTO_RETRY" = "true" ]; then
+              echo "::warning::Archive co ky that bai. Thu lai: archive khong ky roi ky luc export (dung lai cache bien dich)."
+              run_archive retry-nosign "${SETTINGS[@]}" "${UNSIGNED_SETTINGS[@]}"
+              ST=$?
+              if [ $ST -eq 0 ]; then
+                sed -i '' -e '/^ARCHIVE_SIGNED=/d' "$GITHUB_ENV" 2>/dev/null || true
+                echo "ARCHIVE_SIGNED=false" >> "$GITHUB_ENV"
+              fi
+            fi
+          fi
+
+          if [ $ST -ne 0 ]; then echo "::error::xcodebuild archive that bai."; exit $ST; fi
+          [ -d "$ARCHIVE" ] || { echo "::error::Khong tao duoc archive tai $ARCHIVE"; exit 1; }
+          du -sh "$ARCHIVE"
+
+      # ------------------------------------------------------------ export IPA
+      - name: Xuat IPA
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/export"
+          mkdir -p "$OUT"
+          APP="$(find "$ARCHIVE_PATH/Products/Applications" -maxdepth 1 -name '*.app' | head -1)"
+          [ -n "$APP" ] || { echo "::error::Archive khong chua .app"; exit 1; }
+          APP_PLIST="$APP/Info.plist"
+          BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PLIST")"
+          SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PLIST" 2>/dev/null || echo 1.0)"
+          BUILD_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PLIST" 2>/dev/null || echo 1)"
+          DISPLAY="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP_PLIST" 2>/dev/null || basename "$APP" .app)"
+          [ -n "$APP_TITLE" ] && DISPLAY="$APP_TITLE"
+
+          if [ "$UNSIGNED" = "true" ]; then
+            echo "Dong goi IPA khong ky..."
+            rm -rf "$RUNNER_TEMP/Payload"; mkdir -p "$RUNNER_TEMP/Payload"
+            cp -R "$APP" "$RUNNER_TEMP/Payload/"
+            IPA="$OUT/$(basename "$APP" .app).ipa"
+            (cd "$RUNNER_TEMP" && zip -qry "$IPA" Payload)
+          else
+            METHOD="$EXPORT_METHOD"
+            TARGET_BID="${BUNDLE_ID_OPT:-$BID}"
+            cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>$METHOD</string>
+            <key>teamID</key><string>$PROFILE_TEAM</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>$SIGN_IDENTITY_SHA</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>$TARGET_BID</key><string>$PROFILE_NAME</string>
+            </dict>
+            <key>compileBitcode</key><false/>
+            <key>stripSwiftSymbols</key><true/>
+            <key>thinning</key><string>&lt;none&gt;</string>
+            <key>destination</key><string>export</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          PLIST
+            echo "::group::ExportOptions.plist"; cat "$RUNNER_TEMP/ExportOptions.plist"; echo "::endgroup::"
+            LOG="$RUNNER_TEMP/logs/export.log"
+            set +e
+            xcodebuild -exportArchive \
+              -archivePath "$ARCHIVE_PATH" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+              -exportPath "$OUT" 2>&1 | tee "$LOG"
+            ST=${PIPESTATUS[0]}
+            set -e
+            if [ $ST -ne 0 ]; then
+              echo "::error::xcodebuild -exportArchive that bai"
+              tail -n 120 "$LOG"; exit $ST
+            fi
+            IPA="$(find "$OUT" -maxdepth 1 -name '*.ipa' | head -1)"
+          fi
+
+          [ -n "${IPA:-}" ] && [ -f "$IPA" ] || { echo "::error::Khong tao duoc file .ipa"; ls -la "$OUT"; exit 1; }
+
+          # Ten file chi la ten app. exportArchive doi khi dat theo ten scheme
+          # (vi du Unity-iPhone.ipa) nen doi lai cho thong nhat.
+          SAFE="$(basename "$APP" .app)"
+          SAFE="$(printf '%s' "$SAFE" | perl -CSD -MUnicode::Normalize -pe 's/\x{111}/d/g; s/\x{110}/D/g; $_=NFD($_); s/\p{NonspacingMark}//g' 2>/dev/null || printf '%s' "$SAFE")"
+          SAFE="$(printf '%s' "$SAFE" | tr ' ' '-' | tr -cd 'A-Za-z0-9._-')"
+          [ -n "$SAFE" ] || SAFE="App"
+          if [ "$IPA" != "$OUT/$SAFE.ipa" ]; then
+            mv -f "$IPA" "$OUT/$SAFE.ipa"
+            echo "Doi ten: $(basename "$IPA") -> $SAFE.ipa"
+            IPA="$OUT/$SAFE.ipa"
+          fi
+          SIZE=$(stat -f%z "$IPA")
+          SHA=$(shasum -a 256 "$IPA" | awk '{print $1}')
+          echo "IPA: $IPA ($SIZE bytes)"
+
+          # icon cho trang cai dat (neu co)
+          ICON="$(find "$APP" -maxdepth 1 -name 'AppIcon*60x60@2x*.png' | head -1 || true)"
+          [ -z "$ICON" ] && ICON="$(find "$APP" -maxdepth 1 -name 'AppIcon*.png' | sort -r | head -1 || true)"
+          [ -n "$ICON" ] && cp "$ICON" "$RUNNER_TEMP/icon.png" || true
+
+          {
+            echo "IPA_PATH=$IPA"
+            echo "IPA_NAME=$(basename "$IPA")"
+            echo "APP_BUNDLE_ID=$BID"
+            echo "APP_SHORT_VERSION=$SHORT_VER"
+            echo "APP_BUILD_VERSION=$BUILD_VER"
+            echo "APP_DISPLAY_NAME=$DISPLAY"
+            echo "IPA_SIZE=$SIZE"
+            echo "IPA_SHA256=$SHA"
+          } >> "$GITHUB_ENV"
+          echo "ipa_name=$(basename "$IPA")" >> "$GITHUB_OUTPUT"
+
+      # --------------------------------------------------- dua IPA len release
+      - name: Dua IPA len release
+        id: publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_TAG: ${{ inputs.asset_tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$ASSET_TAG" "$IPA_PATH" -R "$GITHUB_REPOSITORY" --clobber
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$ASSET_TAG/$(basename "$IPA_PATH" | sed 's/ /%20/g')"
+          echo "IPA_URL=$URL" >> "$GITHUB_ENV"
+          echo "ipa_url=$URL" >> "$GITHUB_OUTPUT"
+          if [ "$KEEP_SOURCE" != "true" ]; then
+            for A in $(gh release view "$ASSET_TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | grep -E '^project\.zip' || true); do
+              gh release delete-asset "$ASSET_TAG" "$A" -R "$GITHUB_REPOSITORY" -y || true
+            done
+            echo "Da xoa source zip khoi release de tiet kiem dung luong."
+          fi
+
+      # ------------------------------------------------- trang cai dat OTA
+      - name: Tao manifest OTA + trang cai dat
+        id: site
+        shell: bash
+        env:
+          IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          SITE="$RUNNER_TEMP/site"
+          mkdir -p "$SITE"
+          OWNER_LC="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          REPO_NAME="$(basename "$GITHUB_REPOSITORY")"
+          if [ "$(echo "$REPO_NAME" | tr '[:upper:]' '[:lower:]')" = "$OWNER_LC.github.io" ]; then
+            PAGES_BASE="https://$OWNER_LC.github.io"
+          else
+            PAGES_BASE="https://$OWNER_LC.github.io/$REPO_NAME"
+          fi
+          MANIFEST_URL="$PAGES_BASE/manifest.plist"
+          INSTALL_URL="$PAGES_BASE/"
+          ITMS="itms-services://?action=download-manifest&url=$MANIFEST_URL"
+
+          ICON_TAG=""
+          if [ -f "$RUNNER_TEMP/icon.png" ]; then
+            cp "$RUNNER_TEMP/icon.png" "$SITE/icon.png"
+            ICON_TAG="<dict><key>kind</key><string>display-image</string><key>url</key><string>$PAGES_BASE/icon.png</string></dict><dict><key>kind</key><string>full-size-image</string><key>url</key><string>$PAGES_BASE/icon.png</string></dict>"
+          fi
+
+          cat > "$SITE/manifest.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>items</key><array><dict>
+          <key>assets</key><array>
+          <dict><key>kind</key><string>software-package</string><key>url</key><string>$IPA_URL</string></dict>
+          $ICON_TAG
+          </array>
+          <key>metadata</key><dict>
+          <key>bundle-identifier</key><string>${BUNDLE_ID_OPT:-$APP_BUNDLE_ID}</string>
+          <key>bundle-version</key><string>$APP_SHORT_VERSION</string>
+          <key>kind</key><string>software</string>
+          <key>title</key><string>$APP_DISPLAY_NAME</string>
+          </dict></dict></array></dict></plist>
+          PLIST
+
+          cat > "$SITE/build-info.json" <<JSON
+          {
+            "app": "$APP_DISPLAY_NAME",
+            "bundleId": "${BUNDLE_ID_OPT:-$APP_BUNDLE_ID}",
+            "shortVersion": "$APP_SHORT_VERSION",
+            "buildVersion": "$APP_BUILD_VERSION",
+            "ipaName": "$IPA_NAME",
+            "ipaSize": $IPA_SIZE,
+            "ipaSha256": "$IPA_SHA256",
+            "ipaUrl": "$IPA_URL",
+            "manifestUrl": "$MANIFEST_URL",
+            "installUrl": "$INSTALL_URL",
+            "itmsUrl": "$ITMS",
+            "exportMethod": "$EXPORT_METHOD",
+            "unsigned": $( [ "$UNSIGNED" = "true" ] && echo true || echo false ),
+            "repoPrivate": ${IS_PRIVATE:-true},
+            "runId": "$GITHUB_RUN_ID",
+            "releaseTag": "${{ inputs.asset_tag }}"
+          }
+          JSON
+          cp "$SITE/build-info.json" "$RUNNER_TEMP/build-info.json"
+
+          cat > "$SITE/index.html" <<HTML
+          <!doctype html><html lang="vi"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Cai dat $APP_DISPLAY_NAME</title>
+          <style>
+          body{font-family:-apple-system,system-ui,sans-serif;margin:0;padding:32px 20px;background:#0b0d12;color:#e7ecf3;display:flex;justify-content:center}
+          .card{max-width:420px;width:100%;background:#151a23;border:1px solid #232b38;border-radius:18px;padding:28px;text-align:center}
+          img{width:96px;height:96px;border-radius:22px;margin-bottom:16px}
+          h1{font-size:22px;margin:0 0 6px} .v{color:#8b97a8;font-size:14px;margin-bottom:24px}
+          a.btn{display:block;background:#2f6bff;color:#fff;text-decoration:none;padding:15px;border-radius:12px;font-weight:600;font-size:17px}
+          a.alt{display:block;margin-top:12px;color:#8b97a8;font-size:13px}
+          ul{text-align:left;color:#8b97a8;font-size:13px;line-height:1.7;margin-top:24px;padding-left:18px}
+          </style></head><body><div class="card">
+          $( [ -f "$SITE/icon.png" ] && echo '<img src="icon.png" alt="">' || echo '' )
+          <h1>$APP_DISPLAY_NAME</h1>
+          <div class="v">$APP_SHORT_VERSION ($APP_BUILD_VERSION) &middot; $EXPORT_METHOD</div>
+          <a class="btn" href="$ITMS">Cai dat len iPhone</a>
+          <a class="alt" href="$IPA_URL">Tai file .ipa</a>
+          <ul>
+          <li>Mo trang nay bang <b>Safari</b> tren iPhone (Chrome khong chay duoc itms-services).</li>
+          <li>Sau khi cai: Cai dat &rarr; Cai dat chung &rarr; VPN &amp; Quan ly thiet bi &rarr; Tin cay nha phat trien.</li>
+          <li>Ban dev/ad-hoc chi cai duoc tren thiet bi da dang ky UDID trong provisioning profile.</li>
+          </ul>
+          </div></body></html>
+          HTML
+
+          echo "INSTALL_URL=$INSTALL_URL" >> "$GITHUB_ENV"
+          echo "MANIFEST_URL=$MANIFEST_URL" >> "$GITHUB_ENV"
+          echo "install_url=$INSTALL_URL" >> "$GITHUB_OUTPUT"
+
+          PUB="false"
+          if [ "$PUBLISH_PAGES" = "true" ] && [ "$UNSIGNED" != "true" ] && [ "${IS_PRIVATE:-true}" != "true" ]; then
+            PUB="true"
+          fi
+          echo "publish_pages=$PUB" >> "$GITHUB_OUTPUT"
+          if [ "$PUB" != "true" ]; then
+            echo "::notice::Bo qua GitHub Pages (repo private, unsigned, hoac publishPages=false). Cai qua USB bang Sideloadly/3uTools/iMazing."
+          fi
+
+      - name: Chuan bi artifact Pages
+        if: steps.site.outputs.publish_pages == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site
+
+      # ------------------------------------------------------------ artifacts
+      - name: Gom dSYM
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d "${ARCHIVE_PATH:-/nonexistent}/dSYMs" ]; then
+            (cd "$ARCHIVE_PATH" && zip -qry "$RUNNER_TEMP/dSYMs.zip" dSYMs) || true
+          fi
+
+      - name: Tai IPA len artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/export/*.ipa
+            ${{ runner.temp }}/build-info.json
+            ${{ runner.temp }}/site/manifest.plist
+            ${{ runner.temp }}/site/index.html
+            ${{ runner.temp }}/dSYMs.zip
+
+      - name: Tai log len artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          if-no-files-found: ignore
+          retention-days: 7
+          path: ${{ runner.temp }}/logs
+
+      - name: Don keychain
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          rm -rf "$HOME/Library/MobileDevice/Provisioning Profiles" || true
+
+      - name: Tom tat
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## exportipa"
+            echo ""
+            if [ -n "${IPA_NAME:-}" ]; then
+              echo "| | |"
+              echo "|---|---|"
+              echo "| App | ${APP_DISPLAY_NAME:-?} |"
+              echo "| Bundle ID | \`${BUNDLE_ID_OPT:-${APP_BUNDLE_ID:-?}}\` |"
+              echo "| Version | ${APP_SHORT_VERSION:-?} (${APP_BUILD_VERSION:-?}) |"
+              echo "| IPA | \`${IPA_NAME}\` |"
+              echo "| Kieu xuat | ${EXPORT_METHOD} |"
+              echo ""
+              if [ -n "${IPA_URL:-}" ]; then echo "- [Tai .ipa](${IPA_URL})"; fi
+              if [ "${{ steps.site.outputs.publish_pages }}" = "true" ]; then
+                echo "- [Trang cai dat OTA](${INSTALL_URL})"
+              fi
+            else
+              echo "Build that bai - xem artifact \`logs\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Buoc tong ket khong duoc lam hong ket qua build.
+          exit 0
+
+  pages:
+    name: Publish trang cai dat
+    needs: build
+    if: needs.build.outputs.publish_pages == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
