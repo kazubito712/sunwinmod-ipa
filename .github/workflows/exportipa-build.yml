@@ -664,28 +664,26 @@ jobs:
             (cd "$ARCHIVE_PATH" && zip -qry "$RUNNER_TEMP/dSYMs.zip" dSYMs) || true
           fi
 
-      - name: Tai IPA len artifact
+      # Ket qua di theo release chu khong qua artifact: artifact an vao quota
+      # 500 MB cua tai khoan free, day vai lan la nghen ("Artifact storage quota
+      # has been hit") va ca build hong du IPA da xuat xong. Release khong dinh quota.
+      - name: Dua ket qua len release
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ipa
-          if-no-files-found: warn
-          retention-days: 14
-          path: |
-            ${{ runner.temp }}/export/*.ipa
-            ${{ runner.temp }}/build-info.json
-            ${{ runner.temp }}/site/manifest.plist
-            ${{ runner.temp }}/site/index.html
-            ${{ runner.temp }}/dSYMs.zip
-
-      - name: Tai log len artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: logs
-          if-no-files-found: ignore
-          retention-days: 7
-          path: ${{ runner.temp }}/logs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_TAG: ${{ inputs.asset_tag }}
+        run: |
+          set -uo pipefail
+          FILES=""
+          [ -f "$RUNNER_TEMP/build-info.json" ] && FILES="$FILES $RUNNER_TEMP/build-info.json"
+          [ -f "$RUNNER_TEMP/dSYMs.zip" ] && FILES="$FILES $RUNNER_TEMP/dSYMs.zip"
+          if [ -d "$RUNNER_TEMP/logs" ]; then
+            (cd "$RUNNER_TEMP/logs" && zip -qry "$RUNNER_TEMP/logs.zip" .) && FILES="$FILES $RUNNER_TEMP/logs.zip"
+          fi
+          if [ -z "$FILES" ]; then echo "Khong co ket qua phu de dua len."; exit 0; fi
+          # $FILES tach tu co y - duong dan trong RUNNER_TEMP khong co khoang trang.
+          gh release upload "$ASSET_TAG" $FILES -R "$GITHUB_REPOSITORY" --clobber
 
       - name: Don keychain
         if: always()
@@ -717,7 +715,7 @@ jobs:
                 echo "- [Trang cai dat OTA](${INSTALL_URL})"
               fi
             else
-              echo "Build that bai - xem artifact \`logs\`."
+              echo "Build that bai - xem \`logs.zip\` trong release \`${{ inputs.asset_tag }}\`."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           # Buoc tong ket khong duoc lam hong ket qua build.
