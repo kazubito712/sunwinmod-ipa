@@ -341,6 +341,20 @@ jobs:
             echo "::warning::Khong thay $PLIST, bo qua buoc doi version."
           fi
 
+      # Unity (IL2CPP) sinh script "ln -sF" tao symlink vao thu muc buildstate. Tren macOS moi,
+      # -F khong co -f se XOA thu muc dich roi thay bang symlink -> mat Il2CppOutputProject
+      # ("chmod: ...deploy_arm64/il2cpp: No such file"). Doi sang "ln -sfn" (hanh vi dung y).
+      - name: Va script IL2CPP trong pbxproj
+        shell: bash
+        run: |
+          set -uo pipefail
+          if grep -q 'ln -sF' "$PBXPROJ"; then
+            sed -i '' 's/ln -sF /ln -sfn /g' "$PBXPROJ"
+            echo "Da va $(grep -c 'ln -sfn' "$PBXPROJ") dong 'ln -sF' -> 'ln -sfn'"
+          else
+            echo "Khong co 'ln -sF' - bo qua."
+          fi
+
       # ------------------------------------------------------------ archive
       - name: xcodebuild archive
         id: archive
